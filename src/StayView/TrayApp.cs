@@ -65,19 +65,22 @@ sealed class TrayApp
     // foreground) first, at most two. A third promotion demotes the oldest back under the
     // canvas so its tile reappears.
     readonly List<nint> browsed = new();
-    // TileOnly: pinned from its tile (right-hold on a window that is not focused). The tile
-    // stays on the canvas, locked and marked; the real window is not brought in front until
-    // the user clicks the tile, which turns it into an ordinary (in-front) pin.
-    sealed record PinState(Guid HomeDesktop,Native.RECT Bounds,bool Maximized,bool SystemPinned,bool OwnsSystemPin,bool TileOnly=false);
+    // A tile pin and a full-size pin retain their presentation independently of focus.
+    sealed record PinState(Guid HomeDesktop,Native.RECT Bounds,bool Maximized,bool SystemPinned,bool OwnsSystemPin,bool TileOnly,bool WasTopmost);
+    static bool Topmost(nint h)=>(Native.GetWindowLongPtr(h,-20).ToInt64()&8)!=0;
     readonly Dictionary<nint,PinState> pinnedWindows = [];
-    readonly Dictionary<Guid,nint[]> desktopFocus = [];
+    sealed record Presentation(nint[] Order,nint Primary);
+    readonly Dictionary<Guid,Presentation> desktopFocus=[];
+    readonly Dictionary<nint,(int Rank,bool Primary,Native.RECT? Tile)> recorded=[];
+    readonly HashSet<nint> pendingMoves=[];
     long desktopPresentationInteraction=-1;
     bool PreserveDesktopPresentation => desktopPresentationInteraction==input.InteractionVersion;
     bool preserveWindowState;
     nint popoutSavedForeground;
     DispatcherTimer? popoutSettle;
     readonly HashSet<nint> pinRestoring = [];
-    readonly Dictionary<nint,(int Count,long Since)> pinSnapBacks = [];
+    readonly Dictionary<nint,long> nextCorrection=[];
+    readonly Dictionary<nint,(Guid Owner,long Since)> displacedPins=[];
     readonly HashSet<nint> pinBuriedLogged = [];
     long pinBuriedReset;
     int MaxBrowsed => Math.Clamp(settings.MaxBrowsedWindows, Settings.MaxBrowsedWindowsMin, Settings.MaxBrowsedWindowsMax);
@@ -159,17 +162,13 @@ sealed class TrayApp
     // which depends on browse state). Pin and dock stay exclusive.
     bool RestorePin(nint h,SavedWindow s)
     {
-        if(!session.Active||h==0||!Native.IsWindow(h)||IsPinned(h))return false;
+        if(!session.Active||h==0||!Native.IsWindow(h)||IsPinned(h)||!PinnedWindowPolicy.UsableFrame(s.PinBounds))return false;
         if(session.IsDocked(h))session.ApplyDockState(h,false,false);
         bool alreadySystemPinned=s.PinAllDesktops&&settings.NativeDesktopPin&&desktops.IsWindowPinned(h);
         bool systemPinned=s.PinAllDesktops&&settings.NativeDesktopPin&&(alreadySystemPinned||desktops.PinWindow(h));
         var home=s.PinHomeDesktop==Guid.Empty?desktops.WindowDesktop(h):s.PinHomeDesktop;
-        // Only a pin StayView created is unpinned on release (a user's own "show on all
-        // desktops" stays). Not browsing: an in-front pin comes back as a tile pin, like a
-        // pin parked for a desktop switch, instead of a topmost window over the overview.
-        pinnedWindows[h]=new(home,s.PinBounds,s.PinMaximized,systemPinned,systemPinned&&!alreadySystemPinned,TileOnly:s.PinTileOnly||!browsing);
+        pinnedWindows[h]=new(home,s.PinBounds,s.PinMaximized,systemPinned,systemPinned&&!alreadySystemPinned,s.PinTileOnly,Topmost(h));
         Log.Write($"[workspace] pin restored {h} tile={s.PinTileOnly}");
-        PublishBrowsed();session.Reflow();RaisePinsAboveOthers();
         return true;
     }
     IReadOnlyDictionary<nint,(bool TileOnly,Guid Home,Native.RECT Bounds,bool Maximized,bool AllDesktops)> PinSnapshot()
@@ -192,11 +191,13 @@ sealed class TrayApp
         if(!PinnedWindowPolicy.CanPinDocked(session.IsDocked(h))){Log.Write($"[pin] refused {h}: docked");return;}
         if(!fromTile&&!PinnedWindowPolicy.CanPin(minimized,browsing,browsed.Contains(h),CanBrowse(h))){Log.Write($"[pin] refused {h}: minimized={minimized} browsing={browsing} browsed={browsed.Contains(h)} canBrowse={CanBrowse(h)}");return;}
         if(!TryPinGeometry(h,out var bounds,out var maximized)){Log.Write($"[pin] refused {h}: no geometry");return;}
+        if(!PinnedWindowPolicy.UsableFrame(bounds))return;
         if(!minimized)session.NoteUserMoved(h);
+        if(fromTile && session.TryGetCanvasCell(h,out var cell))session.RememberCell(h,cell);
         var desktop=desktops.WindowDesktop(h);if(desktop==Guid.Empty)desktop=desktops.Current;
         bool alreadySystemPinned=settings.NativeDesktopPin&&desktops.IsWindowPinned(h);
         bool systemPinned=settings.NativeDesktopPin&&(alreadySystemPinned||desktops.PinWindow(h));
-        pinnedWindows[h]=new(desktop,bounds,maximized,systemPinned,systemPinned&&!alreadySystemPinned,TileOnly:fromTile&&!minimized);
+        pinnedWindows[h]=new(desktop,bounds,maximized,systemPinned,systemPinned&&!alreadySystemPinned,fromTile&&!minimized,Topmost(h));
         Log.Write($"[pin] pinned {h} at {bounds.Left},{bounds.Top},{bounds.Width},{bounds.Height}; all-desktops={systemPinned}");
         if(minimized){PublishBrowsed();session.Reflow();}
         else if(fromTile)
@@ -223,8 +224,7 @@ sealed class TrayApp
         foreach(var chrome in overlays.Values)chrome.DropTopmost();
         if(!session.Activate(h))
             Log.Write($"[pin] keyboard focus was not taken by {h}; fg={Native.GetForegroundWindow()}");
-        if(pinnedWindows.TryGetValue(h,out var pin)&&Native.GetWindowRect(h,out var now)&&now.Width>0&&now.Height>0)
-            pinnedWindows[h]=pin with {Bounds=now,Maximized=Native.IsZoomed(h)};
+        RestorePinnedGeometry(h);
         foreach(var chrome in overlays.Values)chrome.ReassertBrowseZOrder();
         RaisePinsAboveOthers();
     }
@@ -301,20 +301,22 @@ sealed class TrayApp
     }
     bool ReleasePin(nint h,bool keepOnCurrent=false)
     {
-        pinSnapBacks.Remove(h);
+        nextCorrection.Remove(h);displacedPins.Remove(h);
         if(!pinnedWindows.TryGetValue(h,out var pin))return true;
         if(pin.OwnsSystemPin&&Native.IsWindow(h)&&!desktops.UnpinWindow(h))
         {Log.Write($"[pin] could not release Windows desktop pin for {h}");return false;}
         pinnedWindows.Remove(h);pinRestoring.Remove(h);
-        if(Native.IsWindow(h))Native.SetWindowPos(h,(nint)(-2),0,0,0,0,0x13|0x4000); // leave the topmost band
+        if(Native.IsWindow(h) && Topmost(h)!=pin.WasTopmost)
+            Native.SetWindowPos(h,pin.WasTopmost?-1:-2,0,0,0,0,0x4013);
+        session.Placements.TrackPin(h,false);
         if(keepOnCurrent&&Native.IsWindow(h))
         {
             var current=desktops.Current;
             if(current!=Guid.Empty)
             {
                 var owner=desktops.WindowDesktop(h);
-                if(owner==Guid.Empty||owner!=current)desktops.Move(h,current);
-                session.Placements.SetDesktop(h,current);
+                if(owner==current || (owner!=Guid.Empty && desktops.Move(h,current)))
+                    session.Placements.SetDesktop(h,current);
             }
         }
         return true;
@@ -326,96 +328,95 @@ sealed class TrayApp
         foreach(var h in pinnedWindows.Keys.ToList())
         {
             if(!Native.IsWindow(h)){ReleasePin(h);changed=true;continue;}
-            // The shell owns desktop membership. A switch never sends a pin
-            // home or replays its native placement while it is being uncloaked.
+            // Never migrate a window based on a single shell transition observation.
+            var pin=pinnedWindows[h];
+            var owner=desktops.WindowDesktop(h);
+            if(PinnedWindowPolicy.NeedsHomeReturn(pin.SystemPinned,pin.HomeDesktop,owner))
+            {
+                long now=Environment.TickCount64;
+                if(!displacedPins.TryGetValue(h,out var seen)||seen.Owner!=owner)
+                    displacedPins[h]=(owner,now);
+                else if(now-seen.Since>=1000 && desktops.Current==session.ObservedDesktop
+                    && desktops.List().Any(d=>d.Id==pin.HomeDesktop) && !desktops.IsWindowPinned(h))
+                {
+                    displacedPins[h]=(owner,now);
+                    if(desktops.Move(h,pin.HomeDesktop))session.Placements.SetDesktop(h,pin.HomeDesktop);
+                }
+                continue;
+            }
+            displacedPins.Remove(h);
             RestorePinnedGeometry(h);
         }
         if(changed)PublishBrowsed();
     }
     void RestorePinnedGeometry(nint h)
     {
-        if(PreserveDesktopPresentation || !IsCurrentDesktopStable(h)
-            || !pinnedWindows.TryGetValue(h,out var pin)||pinRestoring.Contains(h)||!Native.IsWindow(h)||Native.IsIconic(h))return;
-        if(Native.DwmGetWindowAttribute(h,14,out var cloaked,4)!=0 || cloaked!=0)return;
+        if(!pinnedWindows.TryGetValue(h,out var pin)||!Native.IsWindow(h)||Native.IsIconic(h)
+            || !Native.IsWindowVisible(h) || (!pin.SystemPinned&&!IsCurrentDesktopStable(h))
+            || Native.DwmGetWindowAttribute(h,14,out var cloak,4)!=0 || cloak!=0
+            || !Native.GetWindowRect(h,out var now) || !PinnedWindowPolicy.UsableFrame(now)
+            || !PinnedWindowPolicy.UsableFrame(pin.Bounds) || session.IsMinimizedDocked(h))return;
+        bool zoomed=Native.IsZoomed(h);
+        if(zoomed==pin.Maximized && (zoomed||PinnedWindowPolicy.IsSettledAdjustment(now,pin.Bounds)))return;
+        // No new baseline on retries. Coalesce duplicate asynchronous location events.
+        long time=Environment.TickCount64;
+        if(time<nextCorrection.GetValueOrDefault(h)||!pinRestoring.Add(h))return;
         try
         {
-            pinRestoring.Add(h);
-            bool minimized=session.IsMinimizedDocked(h);
-            bool zoomed=Native.IsZoomed(h);
-            bool typing=PinnedHasKeyboardFocus(h);
-            // Async only: a synchronous ShowWindow/SetWindowPos on a foreign window from the
-            // thread that hosts the low-level hooks can block in win32k against explorer/DWM.
-            // Skip the correction while this window holds the caret. A show-state or
-            // position fight here is what makes some pinned windows refuse text entry.
-            if(!minimized&&zoomed!=pin.Maximized)
-            {
-                if(!typing)Native.ShowWindowAsync(h,pin.Maximized?3:9);
-                return;
-            }
-            if((minimized||!pin.Maximized)&&Native.GetWindowRect(h,out var now)&&!now.Equals(pin.Bounds))
-            {
-                // A few pixels is the window's own frame, not a user move. Remember it.
-                // A real jump is put back at once - this runs on every LOCATIONCHANGE, so a
-                // pinned window does not follow a drag (native moves are also cancelled in
-                // MoveSizeChanged; apps that drag themselves from their client area, such as
-                // Windscribe, are corrected here). Settled adjustments above never trigger
-                // SetWindowPos, so text entry is not disturbed.
-                // Primary button: physical right when the user swapped buttons (SM_SWAPBUTTON).
-                bool mouseDown=(Native.GetAsyncKeyState(Native.GetSystemMetrics(23)!=0?0x02:0x01)&0x8000)!=0;
-                if(PinnedWindowPolicy.IsSettledAdjustment(now,pin.Bounds))
-                    pinnedWindows[h]=pin with {Bounds=now};
-                else
-                {
-                    // An app that keeps re-positioning itself on its own (tray panels
-                    // re-anchor) would fight the lock and flash. After three snap-backs with
-                    // no button held (the user is not dragging) within 5 s, accept where the
-                    // app puts itself. A user drag never counts toward this.
-                    long t=Environment.TickCount64;
-                    var (count,since)=pinSnapBacks.GetValueOrDefault(h);
-                    if(t-since>5000){count=0;since=t;}
-                    if(!mouseDown&&++count>=3)
-                    {
-                        pinSnapBacks.Remove(h);
-                        pinnedWindows[h]=pin with {Bounds=now};
-                        Log.Write($"[pin] {h} keeps moving itself; pin now holds it at {now.Left},{now.Top}");
-                        return;
-                    }
-                    pinSnapBacks[h]=(count,since);
-                    if(!mouseDown)Log.Write($"[pin] restored {h} to {pin.Bounds.Left},{pin.Bounds.Top} after a move to {now.Left},{now.Top}");
-                    FocusedWindowGeometry.LogIfCaptionHidden(h,pin.Bounds,"pin snap-back");
-                    Native.SetWindowPos(h,0,pin.Bounds.Left,pin.Bounds.Top,pin.Bounds.Width,pin.Bounds.Height,0x4014); // +SWP_ASYNCWINDOWPOS
-                }
-            }
+            nextCorrection[h]=time+80;
+            if(zoomed!=pin.Maximized)Native.ShowWindowAsync(h,pin.Maximized?3:9);
+            else Native.SetWindowPos(h,0,pin.Bounds.Left,pin.Bounds.Top,pin.Bounds.Width,pin.Bounds.Height,0x4014);
         }
-        finally{pinRestoring.Remove(h);}
+        finally {pinRestoring.Remove(h);}
     }
-    static bool PinnedHasKeyboardFocus(nint h)
+    void SavePresentation(Guid id)
     {
-        var fg=Native.GetForegroundWindow();
-        return h!=0 && (fg==h || Native.GetAncestor(fg,2)==h || Native.GetAncestor(fg,3)==h);
+        if(id==Guid.Empty)return;
+        var order=browsed.Where(Native.IsWindow).ToArray();
+        desktopFocus[id]=new(order,order.Contains(session.Selected)?session.Selected:0);
+    }
+    void FlushMoves()
+    {
+        foreach(var h in pendingMoves.ToArray())
+        {
+            pendingMoves.Remove(h);
+            if(!IsPinned(h)&&Native.IsWindow(h)&&!Native.IsIconic(h)
+                && Native.GetWindowRect(h,out var r)&&PinnedWindowPolicy.UsableFrame(r))session.NoteUserMoved(h);
+        }
     }
     void RememberLeavingDesktop()
     {
-        var id=session.PreviousDesktop;
-        if(id!=Guid.Empty)desktopFocus[id]=browsed.Where(Native.IsWindow).ToArray();
+        FlushMoves();
+        SavePresentation(session.PreviousDesktop);
     }
-    // Native HWND placement and show state already belong to Windows. Restore
-    // only which sources StayView presents full-size; no ShowWindow, placement
-    // replay, forced focus, desktop transfer, or second layout pass.
+    // Choose presentation independently of native placement and show state.
     void PresentArrivingDesktop()
     {
         var id=session.ObservedDesktop;
-        var remembered=desktopFocus.GetValueOrDefault(id) ?? Array.Empty<nint>();
-        var focused=DesktopArrangement.FocusOnArrival(remembered,CurrentPinned(),
+        var remembered=desktopFocus.GetValueOrDefault(id)??new Presentation([],0);
+        var focused=DesktopArrangement.FocusOnArrival(remembered.Order,CurrentPinned(),
             h=>CanBrowse(h)&&!IsTilePin(h)&&!session.IsDocked(h),MaxBrowsed);
         browsed.Clear();browsed.AddRange(focused);
         browsing=focused.Count>0;input.Browsing=browsing;
-        session.SelectForPresentation(focused.FirstOrDefault());
+        session.SelectForPresentation(focused.Contains(remembered.Primary)?remembered.Primary:focused.FirstOrDefault(h=>!IsPinned(h)));
         canvasForegroundSince=0;gridReturnForeground=0;
         // Shell foreground events during the handoff are observations. Retain
         // this desktop's full-size/grid choice until the next user interaction.
         desktopPresentationInteraction=input.InteractionVersion;
-        Log.Write($"[desktop] presented {id} full-size={focused.Count} docked={session.DockedSources.Count}");
+        Log.Write($"[desktop] presented {id} full-size={focused.Count} primary={session.Selected} pins={CurrentPinned().Count} docked={session.DockedSources.Count}");
+    }
+    void ReturnKeyboardFocus()
+    {
+        var h=session.Selected;
+        if(h==0 || !browsed.Contains(h) || IsTilePin(h))return;
+        var version=session.DesktopTransitionVersion;
+        var interaction=input.InteractionVersion;
+        queue.TryEnqueue(()=>{
+            if(!session.Active || version!=session.DesktopTransitionVersion || interaction!=input.InteractionVersion
+                || session.Selected!=h || !CanBrowse(h) || session.ObservedDesktop!=desktops.Current
+                || Native.DwmGetWindowAttribute(h,14,out var cloak,4)!=0 || cloak!=0)return;
+            if(Native.GetForegroundWindow()!=h)Native.SetForegroundWindow(h);
+        });
     }
     List<Native.RECT> PinRects()
     {
@@ -443,7 +444,10 @@ sealed class TrayApp
                 && Native.IsAbove(chrome.Handle,h));
             if ((Native.GetWindowLongPtr(h,-20).ToInt64()&8)==0 || buried
                 || (foreground!=0 && foreground!=h && Native.IsAbove(foreground,h)))
+            {
+                if(!pinnedWindows[h].WasTopmost)session.Placements.TrackPin(h,true);
                 Native.SetWindowPos(h,(nint)(-1),0,0,0,0,0x13|0x4000);
+            }
         }
         if(pinBuriedLogged.Count>0&&Environment.TickCount64-pinBuriedReset>5000){pinBuriedLogged.Clear();pinBuriedReset=Environment.TickCount64;}
         optionsWindow?.BringToFront();
@@ -648,16 +652,19 @@ sealed class TrayApp
             // Read on the hook thread: the release point decides a dock drop.
             Native.GetCursorPos(out var releasedAt);
             int transition=session.DesktopTransitionVersion;
-            long interaction=input.InteractionVersion;
             queue.TryEnqueue(async () => {
-                if(!session.Active||transition!=session.DesktopTransitionVersion||!CanBrowse(h))return;
+                if(!session.Active||IsPinned(h)||!Native.IsWindow(h)||Native.IsIconic(h))return;
+                if(transition!=session.DesktopTransitionVersion){session.NoteUserMoved(h);return;}
+                if(!CanBrowse(h))return;
                 StopFocusedDragWatch();
                 if(TryDockFocusedDrag(h,releasedAt))return;
                 // Win+drag posts cross-thread moves. Let the last posted move reach the app
                 // before capturing it; native caption moves use EVENT_SYSTEM_MOVESIZEEND below.
+                session.NoteUserMoved(h);
+                pendingMoves.Add(h);
                 await Task.Delay(80);
-                if(session.Active && transition==session.DesktopTransitionVersion
-                    && interaction==input.InteractionVersion && !input.IsDragging && CanBrowse(h))session.NoteUserMoved(h);
+                if(session.Active && transition==session.DesktopTransitionVersion && !input.IsDragging
+                    && !IsPinned(h) && CanBrowse(h) && pendingMoves.Remove(h))session.NoteUserMoved(h);
             });
         };
         catalog.MoveSizeChanged += (h,started) => {
@@ -762,6 +769,10 @@ sealed class TrayApp
         });
         // Escape keeps its established meaning: dismiss the whole overview. Session
         // teardown releases every pin after restoring the original desktop placements.
+        input.ExitRequested += () => queue.TryEnqueue(()=>{
+            Log.Write("[exit] double Esc");
+            ExitWithBanner();
+        });
         input.Escape += () => queue.TryEnqueue(() => {
             bool wasActive=session.Active;
             session.Exit();
@@ -780,6 +791,7 @@ sealed class TrayApp
                 switch (tray.Menu()) { case 1: session.Enter(); break; case 2: ShowOptions(); break; case 3: ExitWithBanner(); break; }
             }
         };
+        session.Entering+=RestorePreviousOverview;
         session.LayoutChanged += layout => {
             input.SetOverview(true);
             foreach (var pair in overlays.Where(x => !layout.ContainsKey(x.Key))) pair.Value.Hide();
@@ -789,6 +801,9 @@ sealed class TrayApp
                     overlays[monitor] = chrome;
                 }
                 chrome.Render(monitor, tiles, input.HotkeyText,browsed,PinnedSet());
+                if(Environment.GetEnvironmentVariable("STAYVIEW_TRACE_LAYOUT")=="1")
+                    foreach(var tile in tiles)
+                        Log.Write($"[layout] {tile.Window.Handle} {tile.Cell.Left} {tile.Cell.Top} {tile.Cell.Width} {tile.Cell.Height} {IsPinned(tile.Window.Handle)} {browsed.Contains(tile.Window.Handle)}");
             }
             // Save state: dock/pin restores wait for a rendered overview. Queued, not called
             // here: docking reflows, which would re-enter this handler.
@@ -811,17 +826,27 @@ sealed class TrayApp
             foreach(var h in pinnedWindows.Where(p=>p.Value.HomeDesktop==id).Select(p=>p.Key).ToList())
                 pinnedWindows[h]=pinnedWindows[h] with {HomeDesktop=current};
         };
-        session.Leaving += () => { desktopPresentationInteraction=-1; desktopFocus.Clear(); RecordLayout(); SaveOnOverviewClosed(); activationVersion++; activating=false; CancelAnimations(); nativeGestures.Clear(); overviewMinimizing.Clear(); ClosePopout(); CloseOptions(); browsing = false; ClearBrowsed(); ReleaseAllPins(); pinnedWindows.Clear(); pinRestoring.Clear(); pinSnapBacks.Clear(); input.Browsing = false; input.SetOverview(false); foreach (var chrome in overlays.Values) chrome.Hide(); signature = ""; };
+        session.Leaving += () => {
+            desktopPresentationInteraction=-1;RecordLayout();desktopFocus.Clear();pendingMoves.Clear();
+            SaveOnOverviewClosed();activationVersion++;activating=false;CancelAnimations();
+            nativeGestures.Clear();overviewMinimizing.Clear();ClosePopout();CloseOptions();
+            browsing=false;ClearBrowsed();ReleaseAllPins();pinnedWindows.Clear();pinRestoring.Clear();
+            nextCorrection.Clear();displacedPins.Clear();input.Browsing=false;input.SetOverview(false);
+            foreach(var chrome in overlays.Values)chrome.Hide();signature="";
+        };
         // One presentation change at the desktop boundary. Keep the departing
         // native windows intact and install the arriving browse state before Render.
         session.DesktopSwitched += () => {
             RememberLeavingDesktop();
+            input.CancelDesktopGesture();
+            foreach(var chrome in overlays.Values)chrome.CancelDesktopGesture();
             activationVersion++;activating=false;
             CommitAnimations();nativeGestures.Clear();nativeGestureOrigins.Clear();overviewMinimizing.Clear();
             StopFocusedDragWatch();
             tileDragInteraction=false;refrontAfterCanvasGesture=false;
             PresentArrivingDesktop();
             SyncPopoutForDesktop();
+            ReturnKeyboardFocus();
         };
         catalog.ForegroundChanged += () => queue.TryEnqueue(() => {
             if(!session.Active) return;
@@ -944,7 +969,7 @@ sealed class TrayApp
     }
     void RestoreLayoutOnly(List<(SavedWindow Saved,nint Handle)> matched)
     {
-        foreach(var (s,h) in matched)if(s.Pinned||s.Docked)pendingLayout.Add((s,h));
+        pendingLayout.AddRange(matched);
         ApplyPendingLayout();
     }
     // Dock and pin restores that need a rendered overview (applied from LayoutChanged).
@@ -961,7 +986,7 @@ sealed class TrayApp
             Native.SetWindowPlacement(h,ref p);
             if(session.Active)session.NoteUserMoved(h);
             Log.Write($"[workspace] placed {h} '{s.Title}' desktop={s.DesktopId}");
-            if(s.Pinned||s.Docked)pendingLayout.Add((s,h));
+            pendingLayout.Add((s,h));
         }
         ApplyPendingLayout();
     }
@@ -972,9 +997,24 @@ sealed class TrayApp
         foreach(var (s,h) in batch)
         {
             if(!Native.IsWindow(h))continue;
+            if(s.TileBounds is {} cell)session.RememberCell(h,cell);
             if(s.Pinned)RestorePin(h,s);
-            else if(s.Docked){foreach(var c in overlays.Values)c.PresetDockSide(h,s.DockLeft);session.DockTile(h);}
+            else if(s.Docked){foreach(var c in overlays.Values)c.PresetDockSide(h,s.DockLeft);session.ApplyDockState(h,true,false);}
+            recorded[h]=(s.BrowseRank,s.Primary,s.TileBounds);
         }
+        LoadPresentation();
+        session.Reflow();
+        ReturnKeyboardFocus();
+    }
+    void LoadPresentation()
+    {
+        foreach(var group in recorded.Where(p=>p.Value.Rank>0 && Native.IsWindow(p.Key)).GroupBy(p=>desktops.WindowDesktop(p.Key)))
+        {
+            if(group.Key==Guid.Empty)continue;
+            desktopFocus[group.Key]=new(group.OrderBy(p=>p.Value.Rank).Select(p=>p.Key).ToArray(),
+                group.FirstOrDefault(p=>p.Value.Primary).Key);
+        }
+        PresentArrivingDesktop();
     }
     OverlayChrome NewOverlay() { var chrome = new OverlayChrome(session, settings, ShowOptions); WireOverlay(chrome); return chrome; }
     // Save state: saved once at session end (WM_QUERYENDSESSION) or on exit, never both.
@@ -986,7 +1026,9 @@ sealed class TrayApp
     {
         try
         {
-            var windows=WorkspaceCapture.Capture(catalog,desktops,placement,docked,dockLeft,pins);
+            if(session.Active)CapturePresentation();
+            var windows=WorkspaceCapture.Capture(catalog,desktops,placement,docked,dockLeft,pins,
+                h=>recorded.GetValueOrDefault(h));
             if(WorkspaceStore.Save(new WorkspaceFile(SessionKey.Current(),windows)))Log.Write($"[workspace] saved {windows.Count} windows ({reason})");
         }
         catch(Exception ex){Log.Write("[workspace] save failed: "+ex);}
@@ -1210,12 +1252,10 @@ sealed class TrayApp
     // resident; the hotkey re-summons the grid.
     bool AdoptForeground(nint h, bool restoreDocked = false)
     {
-        if(!session.Active||!CanBrowse(h))return false;
+        if(!session.Active||IsTilePin(h)||!CanBrowse(h))return false;
         if(!session.Placements.Entries.ContainsKey(h))session.Reflow();
         if(!session.Activate(h,requestForeground:false,restoreDocked:restoreDocked))return false;
         activationVersion++;activating=false;CancelAnimations();
-        if(pinnedWindows.TryGetValue(h,out var pin)&&pin.TileOnly)
-            pinnedWindows[h]=pin with {TileOnly=false};
         browsing=true;input.Browsing=true;gridReturnForeground=0;
         foreach(var chrome in overlays.Values)chrome.DropTopmost();
         Promote(h);RaisePinsAboveOthers();
@@ -1504,7 +1544,7 @@ sealed class TrayApp
         var animation=AnimateWindowsAsync(bounds,false);
         // Restore the miniatures first so there is no one-frame hole when the browsed
         // real windows are sent back.
-        browsed.Clear();browsed.AddRange(pinned);PublishBrowsed();
+        browsed.Clear();browsed.AddRange(pinned);session.SelectForPresentation(0);PublishBrowsed();
         // The overview cannot become topmost while pinned HWNDs must remain visible above
         // it. Explicitly bury only the ordinary windows whose miniatures were just restored.
         if(pinned.Count>0)
@@ -1574,13 +1614,17 @@ sealed class TrayApp
         foreach(var chrome in overlays.Values)chrome.ApplyAppearance();
         primary.ApplyAppearance();
     }
-    void ApplyLayoutSettings()
+    void ApplyLayoutSettings(LayoutChange change)
     {
-        ApplyAppearance();
-        TrimBrowsed();
-        session.ApplyAutoArrangeSetting();
-        session.ApplyDockMinimizedSetting();
-        if(session.Active&&!browsing&&!overlays.Values.Any(c=>c.IsDragging))session.Reflow();
+        switch(change)
+        {
+            case LayoutChange.FocusLimit: TrimBrowsed(); return;
+            case LayoutChange.Arrange: session.ApplyAutoArrangeSetting(); break;
+            case LayoutChange.Dock: session.ApplyDockMinimizedSetting(); break;
+            case LayoutChange.Strip: break;
+        }
+        if(session.Active && !session.DragActive && !overlays.Values.Any(c=>c.IsDragging))
+            session.Reflow();
     }
     // Exit shows the "Taskview++" banner, shuts down behind it (placements restored, helpers
     // stopped) once it has painted, then fades it and quits. Cosmetic: any banner failure
@@ -1613,8 +1657,41 @@ sealed class TrayApp
     // layout is recorded as the overview closes, so an exit from the tray later still saves it.
     sealed record LayoutRecord(HashSet<nint> Docked,Dictionary<nint,bool?> Sides,IReadOnlyDictionary<nint,(bool TileOnly,Guid Home,Native.RECT Bounds,bool Maximized,bool AllDesktops)> Pins);
     LayoutRecord? lastLayout;
+    readonly Dictionary<nint,uint> recordedProcesses=[];
+    void RestorePreviousOverview()
+    {
+        if(lastLayout==null)return;
+        foreach(var (h,state) in recorded.ToArray())
+        {
+            Native.GetWindowThreadProcessId(h,out var pid);
+            if(pid==0||pid!=recordedProcesses.GetValueOrDefault(h)){recorded.Remove(h);continue;}
+            if(state.Tile is {} cell)session.RememberCell(h,cell);
+            if(!lastLayout.Pins.TryGetValue(h,out var pin) || session.IsDocked(h))continue;
+            var owner=desktops.WindowDesktop(h);
+            bool already=pin.AllDesktops && settings.NativeDesktopPin && desktops.IsWindowPinned(h);
+            bool all=already||(pin.AllDesktops && settings.NativeDesktopPin && desktops.PinWindow(h));
+            pinnedWindows[h]=new(owner==Guid.Empty?pin.Home:owner,pin.Bounds,pin.Maximized,all,all&&!already,pin.TileOnly,Topmost(h));
+        }
+        LoadPresentation();
+        ReturnKeyboardFocus();
+    }
+    void CapturePresentation()
+    {
+        SavePresentation(session.ObservedDesktop);
+        recorded.Clear();recordedProcesses.Clear();
+        foreach(var w in session.DesktopWindows())
+        {
+            var h=w.Handle;
+            Native.GetWindowThreadProcessId(h,out var pid);
+            recordedProcesses[h]=pid;
+            var state=desktopFocus.GetValueOrDefault(desktops.WindowDesktop(h));
+            int rank=state==null?0:Array.IndexOf(state.Order,h)+1;
+            recorded[h]=(rank,rank>0&&state?.Primary==h,session.SavedCell(h));
+        }
+    }
     void RecordLayout()
     {
+        CapturePresentation();
         var docked=session.DockedSources.Where(Native.IsWindow).ToHashSet();
         lastLayout=new(docked,docked.ToDictionary(h=>h,DockLeftOf),PinSnapshot());
     }

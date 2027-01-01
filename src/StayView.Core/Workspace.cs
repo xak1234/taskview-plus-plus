@@ -42,7 +42,13 @@ public sealed record SavedWindow(
     string Exe,string CommandLine,string ProcessKey,string? ExplorerFolder,
     string Class,string Title,Guid DesktopId,Native.WINDOWPLACEMENT Placement,int Z,
     bool Docked,bool DockLeft,
-    bool Pinned,bool PinTileOnly,Guid PinHomeDesktop,Native.RECT PinBounds,bool PinMaximized,bool PinAllDesktops);
+    bool Pinned,bool PinTileOnly,Guid PinHomeDesktop,Native.RECT PinBounds,bool PinMaximized,bool PinAllDesktops)
+{
+    // Zero is the unfocused grid. Positive ranks retain full-size order.
+    public int BrowseRank {get;init;}
+    public bool Primary {get;init;}
+    public Native.RECT? TileBounds {get;init;}
+}
 
 public sealed record WorkspaceFile(SessionKey Session,List<SavedWindow> Windows)
 {

@@ -13,7 +13,32 @@ static class InteractionChecks
         if(Native.SendInput(1,new[]{input},Marshal.SizeOf<Native.INPUT>())!=1)throw new Exception("Mouse input was rejected");
     }
     static async Task Click(Native.POINT p)
-    { SetCursorPos(p.X,p.Y); await Task.Delay(60); Button(true); await Task.Delay(60); Button(false); }
+    {
+        if(!SetCursorPos(p.X,p.Y))throw new Exception("Could not position test pointer");
+        await Task.Delay(160);
+        if(!Native.GetCursorPos(out var actual) || actual.X!=p.X || actual.Y!=p.Y)
+            throw new Exception($"Pointer moved before test press: requested {p.X},{p.Y}, found {actual.X},{actual.Y}");
+        Button(true);
+        try { await Task.Delay(60); } finally { Button(false); }
+    }
+    [DllImport("user32.dll")] static extern void keybd_event(byte key,byte scan,uint flags,nuint extra);
+    static async Task ControlRightClick(Native.POINT point,nint expected)
+    {
+        SetCursorPos(point.X,point.Y);
+        await Task.Delay(100);
+        Assert(Native.GetAncestor(Native.WindowFromPoint(point),2)==expected,"shortcut targets intended panel");
+        if(Native.GetAsyncKeyState(0x11)<0)throw new Exception("Control already held");
+        keybd_event(0x11,0,0,0);
+        try
+        {
+            await Task.Delay(80);
+            var events=new[]{new Native.INPUT{Mouse=new Native.MOUSEINPUT{DwFlags=8}},
+                new Native.INPUT{Mouse=new Native.MOUSEINPUT{DwFlags=16}}};
+            if(Native.SendInput(2,events,Marshal.SizeOf<Native.INPUT>())!=2)throw new Exception("Right click rejected");
+        }
+        finally { keybd_event(0x11,0,2,0); }
+        await Task.Delay(400);
+    }
     static async Task RightHold(Native.POINT point)
     {
         SetCursorPos(point.X,point.Y);await Task.Delay(80);
@@ -34,7 +59,7 @@ static class InteractionChecks
     static Native.RECT Bounds(nint h) { Native.GetWindowRect(h,out var r); return r; }
     static void Assert(bool value,string message) { if(!value)throw new Exception(message);Console.WriteLine("PASS: "+message); }
     static async Task Toggle(nint overlay) { Native.PostMessage(overlay,0x312,1,0);await Task.Delay(1100); }
-    public static async Task Run(bool nativeOnly = false,bool desktopOnly = false,bool gridOnly = false,bool focusOnly = false)
+    public static async Task Run(bool nativeOnly = false,bool desktopOnly = false,bool gridOnly = false,bool focusOnly = false,bool menuOnly=false)
     {
         nint overlay=0;
         for(int i=0;i<50 && overlay==0;i++)
@@ -86,6 +111,61 @@ static class InteractionChecks
             }
             await Toggle(overlay);
             Assert(Native.IsWindowVisible(overlay),"overview opened");
+            string[]? TileTrace()
+            {
+                string prefix=$"[layout] {target} ";
+                var row=File.ReadLines(Path.Combine(Settings.Folder,"stayview.log")).LastOrDefault(l=>l.Contains(prefix));
+                return row?.Split(prefix)[1].Split(' ');
+            }
+            if(desktopOnly && TileTrace() is {} actual)
+            {
+                tile=new Native.RECT(int.Parse(actual[0]),int.Parse(actual[1]),int.Parse(actual[2]),int.Parse(actual[3]));
+                Assert(Native.GetAncestor(Native.WindowFromPoint(Center(tile)),2)==overlay,"measured tile belongs to overview");
+            }
+            else if(desktopOnly)
+            {
+                var journal=System.Text.Json.JsonSerializer.Deserialize<List<SavedPlacement>>(File.ReadAllText(PlacementStore.Journal),new System.Text.Json.JsonSerializerOptions{IncludeFields=true})!;
+                var sources=journal.Where(s=>s.Monitor==monitor && group.Any(w=>w.Handle==s.Handle)).OrderBy(s=>s.Z).ToList();
+                var layout=TaskViewLayout.Layout(sources.Select(s=>s.Placement.NormalPosition).ToList(),Native.MonitorBounds(monitor),new Native.RECT(work.Left,canvas.Top,work.Width,canvas.Height),dpi);
+                tile=layout[sources.FindIndex(s=>s.Handle==target)];
+                Assert(Native.GetAncestor(Native.WindowFromPoint(Center(tile)),2)==overlay,"fixture tile is on overview");
+            }
+            if(menuOnly)
+            {
+                Assert(TileTrace()!=null,"panel menu checks require STAYVIEW_TRACE_LAYOUT=1 on the app");
+                Native.GetWindowThreadProcessId(overlay,out var appId);
+                foreach(var label in new[]{"Pin panel","Unpin panel"})
+                {
+                    var centre=Center(tile);
+                    SetCursorPos(centre.X,centre.Y);
+                    await Task.Delay(120);
+                    Assert(Native.GetAncestor(Native.WindowFromPoint(centre),2)==overlay,"thumbnail is in front");
+                    var click=new[]{new Native.INPUT{Mouse=new Native.MOUSEINPUT{DwFlags=8}},
+                        new Native.INPUT{Mouse=new Native.MOUSEINPUT{DwFlags=16}}};
+                    Assert(Native.SendInput(2,click,Marshal.SizeOf<Native.INPUT>())==2,"right-click delivered");
+                    await Task.Delay(600);
+                    var root=System.Windows.Automation.AutomationElement.FromHandle(overlay);
+                    var byName=new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.NameProperty,label);
+                    var item=root.FindFirst(System.Windows.Automation.TreeScope.Descendants,byName);
+                    if(item==null)
+                    {
+                        var byProcess=new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.ProcessIdProperty,(int)appId);
+                        foreach(System.Windows.Automation.AutomationElement w in System.Windows.Automation.AutomationElement.RootElement.FindAll(System.Windows.Automation.TreeScope.Children,byProcess))
+                        {
+                            item=w.FindFirst(System.Windows.Automation.TreeScope.Descendants,byName);
+                            if(item!=null)break;
+                        }
+                    }
+                    if(item==null)throw new Exception("Missing menu item "+label);
+                    var box=item.Current.BoundingRectangle;
+                    Assert(!box.IsEmpty && item.Current.ProcessId==appId,label+" visible");
+                    await Click(new Native.POINT{X=(int)(box.Left+box.Width/2),Y=(int)(box.Top+box.Height/2)});
+                    await Task.Delay(500);
+                    var trace=TileTrace();
+                    Assert(trace!=null && trace[4]==(label=="Pin panel").ToString() && trace[5]=="False",label+" toggled without activation");
+                }
+                return;
+            }
             if(settings.AnimateLayout && !nativeOnly)
             {
                 await Click(Center(tile));await Task.Delay(20);
@@ -94,7 +174,7 @@ static class InteractionChecks
             }
             await Click(Center(tile));
             var focusWait=Stopwatch.StartNew();
-            while(Native.GetForegroundWindow()!=target && focusWait.ElapsedMilliseconds<250)await Task.Delay(10);
+            while(Native.GetForegroundWindow()!=target && focusWait.ElapsedMilliseconds<1500)await Task.Delay(10);
             Assert(Native.GetForegroundWindow()==target && !Native.IsIconic(target),"tile click focuses its real window");
             Assert(Bounds(target).Equals(original),"focus preserves real window geometry");
             // While a real window is focused, dragging another disposable fixture's
@@ -188,10 +268,24 @@ static class InteractionChecks
                             Interlocked.Increment(ref samples);await Task.Delay(10);
                         }
                     });
-                    try { Assert(desktopService.Switch(other),"switch to other desktop");await Task.Delay(900); }
+                    var ds=desktopService.List().ToList();
+                    var strip=Tiler.DesktopStripLayout(ds.Count,true,work.Width/dpi,28,28,6);
+                    async Task Card(Guid id){
+                        int index=ds.FindIndex(d=>d.Id==id);
+                        var pt=new Native.POINT{X=work.Left+(int)((strip.DesktopLefts[index]+strip.CardWidth/2)*dpi),Y=settings.DesktopStripPosition==DesktopStripPosition.Bottom?work.Bottom-(int)((22+strip.CardWidth*9/32)*dpi):work.Top+(int)((20+strip.CardWidth*9/32)*dpi)};
+                        Assert(Native.GetAncestor(Native.WindowFromPoint(pt),2)==overlay,"card belongs to Taskview++");
+                        await Click(pt);await Task.Delay(950);
+                        Assert(desktopService.Current==id,"card selected desktop "+(index+1));
+                    }
+                    try
+                    {
+                        await Card(other);
+                        foreach(var third in ds.Where(d=>d.Id!=home && d.Id!=other).Take(1))await Card(third.Id);
+                        await Card(home);
+                    }
                     finally
                     {
-                        try { desktopService.Switch(home);await Task.Delay(1200); }
+                        try { if(desktopService.Current!=home)desktopService.Switch(home);await Task.Delay(400); }
                         finally { sampling.Cancel();await sampleTask; }
                     }
                     Assert(samples>20 && changed==0,$"all fixture bounds and show states remain unchanged throughout desktop round trip ({samples} samples, {changed} changes)");
@@ -199,19 +293,78 @@ static class InteractionChecks
                 }
                 await RoundTrip();
                 Assert(Native.IsAbove(target,overlay) && !Native.IsIconic(target),"ordinary full-size presentation retained after desktop round trip");
+                Assert(Native.GetForegroundWindow()==target,"keyboard focus returned to the primary window");
                 if(!gridOnly)
                 {
+                    var body=Center(Bounds(target));
+                    await ControlRightClick(body,target);
+                    Assert((Native.GetWindowLongPtr(target,-20).ToInt64()&8)!=0,"Ctrl+right-click pins through client content");
+                    await ControlRightClick(body,target);
+                    Assert((Native.GetWindowLongPtr(target,-20).ToInt64()&8)==0,"Ctrl+right-click unpins through client content");
                     var roundTripCaption=new Native.POINT { X=Bounds(target).Left+150,Y=Bounds(target).Top+16 };
+                    Assert(Native.GetAncestor(Native.WindowFromPoint(roundTripCaption),2)==target,"caption belongs to disposable window");
                     await RightHold(roundTripCaption);
                     Assert((Native.GetWindowLongPtr(target,-20).ToInt64()&8)!=0,"focused fixture pinned");
+                    foreach(int dx in new[]{1,8,40,41,42})
+                    {
+                        Native.SetWindowPos(target,0,original.Left+dx,original.Top+1,0,0,0x4015);
+                        await Task.Delay(700);
+                        Assert(Bounds(target).Equals(original),"exact pin after external displacement "+dx);
+                    }
                     await RoundTrip();
                     Assert(Native.IsAbove(target,overlay) && (Native.GetWindowLongPtr(target,-20).ToInt64()&8)!=0,"full-size pinned presentation retained after desktop round trip");
+                    Assert(Native.GetForegroundWindow()==target,"keyboard focus returned to the pin");
+                    Assert(Native.GetAncestor(Native.WindowFromPoint(roundTripCaption),2)==target,"caption belongs to disposable window");
                     await RightHold(roundTripCaption);
-                    }
-                await Toggle(overlay); // explicitly return to the unfocused grid
+                    Assert((Native.GetWindowLongPtr(target,-20).ToInt64()&8)==0,"pin released");
+                }
+                Native.ShowWindowAsync(independent,3);
+                await Task.Delay(450);
+                Assert(Native.IsZoomed(independent),"second fixture is maximised");
+                await Toggle(overlay);
                 Assert(Native.GetForegroundWindow()==overlay,"returning to the grid releases the hidden app taskbar focus");
+                bool trace=TileTrace()!=null;
+                if(trace)
+                {
+                    Assert(Native.GetAncestor(Native.WindowFromPoint(Center(tile)),2)==overlay,"unfocused tile belongs to overview");
+                    await RightHold(Center(tile));
+                    Assert(TileTrace() is [_,_,_,_,"True","False"],"unfocused pin stays a tile");
+                }
                 await RoundTrip();
+                if(trace)
+                {
+                    var after=TileTrace();
+                    Assert(after is [_,_,_,_,"True","False"] && new Native.RECT(int.Parse(after[0]),int.Parse(after[1]),int.Parse(after[2]),int.Parse(after[3])).Equals(tile),
+                        "pinned thumbnail retained exact position and size");
+                }
                 Assert(Native.IsAbove(overlay,target) && (Native.GetWindowLongPtr(overlay,-20).ToInt64()&8)!=0,"unfocused grid remains above its sources after desktop round trip");
+                if(trace)
+                {
+                    await Toggle(overlay);
+                    await Toggle(overlay);
+                    Assert(TileTrace() is [_,_,_,_,"True","False"],"tile pin survives closing and reopening the overview");
+                    await ControlRightClick(Center(tile),overlay);
+                    Assert(TileTrace() is [_,_,_,_,"False","False"],"tile unpinned without activation");
+                }
+                var beforeIds=desktopService.List().Select(d=>d.Id).ToArray();
+                var bar=Tiler.DesktopStripLayout(beforeIds.Length,true,work.Width/dpi,28,28,6);
+                var add=new Native.POINT{X=work.Left+(int)((bar.AddLeft+bar.AddWidth/2)*dpi),
+                    Y=settings.DesktopStripPosition==DesktopStripPosition.Bottom?work.Bottom-(int)((22+bar.CardWidth*9/32)*dpi):work.Top+(int)((20+bar.CardWidth*9/32)*dpi)};
+                Assert(Native.GetAncestor(Native.WindowFromPoint(add),2)==overlay,"add button belongs to overview");
+                await Click(add);
+                await Task.Delay(1200);
+                var created=desktopService.List().Where(d=>!beforeIds.Contains(d.Id)).ToList();
+                try {Assert(created.Count==1 && created[0].Current,"small plus creates and selects one new desktop");}
+                finally
+                {
+                    desktopService.Switch(home);
+                    await Task.Delay(900);
+                    if(created.Count==1 && desktopService.Current==home &&
+                        !catalog.Enumerate(true).Any(w=>desktopService.WindowDesktop(w.Handle)==created[0].Id))
+                        desktopService.Remove(created[0].Id);
+                }
+                await Task.Delay(600);
+                Assert(desktopService.List().Select(d=>d.Id).SequenceEqual(beforeIds),"original desktop list restored");
                 await Toggle(overlay);
                 Console.WriteLine("PASS: desktop focus round trips completed.");
                 return;

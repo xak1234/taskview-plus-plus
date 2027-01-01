@@ -254,7 +254,7 @@ sealed class DockView : IDisposable
                 transitionStarts[item.Source]=before.VisualCell;
                 PositionRect(item,before.VisualCell,PositionWriter.Layout);
             }
-            else if(transition==DesktopTransitionMode.Appear)Position(item, PositionWriter.Layout);
+            else if(transition==DesktopTransitionMode.Appear || session.IsPinned(item.Source))Position(item, PositionWriter.Layout);
             else
             {
                 // FlyIn (soft animation on open): start at the window's REAL screen rect so
@@ -909,10 +909,24 @@ sealed class DockView : IDisposable
             Y=work.Top +(int)Math.Round(p.Y*scale)
         };
     }
-    void ShowDockMenu(Item item, Windows.Foundation.Point position)
+    void ShowPanelMenu(Item item, Windows.Foundation.Point position)
     {
         var menu=new MenuFlyout();
         GlassAppearance.StyleGreyMenu(menu);
+        if(!item.Docked)
+        {
+            var pin=new MenuFlyoutItem {
+                Text=session.IsPinned(item.Source)?"Unpin panel":"Pin panel",
+                Foreground=GlassAppearance.MenuWhiteBrush()
+            };
+            pin.Click+=(_,_)=>{
+                ClearHover();
+                TilePinToggle?.Invoke(item.Source);
+            };
+            menu.Items.Add(pin);
+            menu.ShowAt(canvas,new FlyoutShowOptions{Position=position});
+            return;
+        }
         var close=new MenuFlyoutItem {
             Text="Close",
             Foreground=GlassAppearance.MenuWhiteBrush()
@@ -1101,7 +1115,7 @@ sealed class DockView : IDisposable
             bool stationary=Math.Max(Math.Abs(current.X-pinHoldStart.X),Math.Abs(current.Y-pinHoldStart.Y))<8;
             CancelPinHold(e.Pointer);
             var item=items.FirstOrDefault(i=>i.Source==source);
-            if(!held&&stationary&&item?.Docked==true)ShowDockMenu(item,point.Position);
+            if(!held && stationary && item!=null)ShowPanelMenu(item,point.Position);
             if(held)PinGestureCompleted?.Invoke(source);
             e.Handled=true;
             return;
@@ -1378,6 +1392,16 @@ sealed class DockView : IDisposable
         if (!removed) return;
         foreach(var source in dockBorders.Keys.Where(s=>!Native.IsWindow(s)).ToList())
             RemoveDockBorder(source);
+    }
+    public void CancelDesktopGesture()
+    {
+        CancelPinHold(null);
+        if(!IsDragging)return;
+        dragPhase=DragPhase.Idle;
+        dragSource=0; pointerId=0; dragPointer=null; pressedDocked=false; focusStandIn=false;
+        contactTimer.Stop();dragFrame.Stop();dragFramePending=false;
+        StopRepel();plasma.Stop();ClearExternalDragPreview();
+        canvas.ReleasePointerCaptures();
     }
     public void Clear()
     {

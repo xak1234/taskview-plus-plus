@@ -1,6 +1,24 @@
 using System.Runtime.InteropServices;
 namespace StayView.Core;
 
+// The first Esc must start in an open overview. Its normal action can dismiss
+// the grid before the second key-down reaches the hook.
+public sealed class EscapeSequence
+{
+    public const uint IntervalMs=600;
+    uint? first;
+    bool held;
+    public void Cancel()=>first=null;
+    public void Release()=>held=false;
+    public bool Press(uint time,bool overview,bool plain)
+    {
+        if(held)return false;
+        held=true;
+        bool quit=plain && first is uint start && unchecked(time-start)<=IntervalMs;
+        first=plain && overview && !quit ? time : null;
+        return quit;
+    }
+}
 public sealed class InputHooks : IDisposable
 {
     readonly nint hwnd;
@@ -65,7 +83,9 @@ public sealed class InputHooks : IDisposable
     volatile bool rightHoldTriggered;
     volatile bool rightDragAllowed;
     bool rightHoldMoved;
+    readonly EscapeSequence escapeSequence=new();
     public event Action? Escape;
+    public event Action? ExitRequested;
     public event Action? Toggle;
     public event Action<nint>? PinToggle;
     public event Action<nint>? TaskbarInvoked;
@@ -89,7 +109,8 @@ public sealed class InputHooks : IDisposable
         var mouse = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lp);
         if (mouse.ExtraInfo == DragSentinel)
             return Native.CallNextHookEx(mouseHook, code, wp, lp);
-        if(msg is 0x201 or 0x204 or 0x207 or 0x20B or 0x20A or 0x20E)InteractionVersion++;
+        if(msg is 0x201 or 0x204 or 0x207 or 0x20B or 0x20A or 0x20E)
+        { InteractionVersion++; escapeSequence.Cancel(); }
         if(msg==0x201)
         {
             var root=Native.GetAncestor(Native.WindowFromPoint(mouse.Point),2);
@@ -161,7 +182,7 @@ public sealed class InputHooks : IDisposable
             int distance=Math.Max(Math.Abs(mp.X-dragStart.X),Math.Abs(mp.Y-dragStart.Y));
             if(dragButton==2&&!rightDragAllowed)
             {
-                if(distance>=DragThreshold){rightHoldMoved=true;CancelRightHold();}
+                if(distance>=Math.Max(10,Native.GetSystemMetrics(68)*2)){rightHoldMoved=true;CancelRightHold();}
                 return Native.CallNextHookEx(mouseHook, code, wp, lp);
             }
             if (!dragging)
@@ -378,6 +399,13 @@ public sealed class InputHooks : IDisposable
         StartRightHold(target);
         return true;
     }
+    bool PinShortcut(nint target)
+    {
+        if(Native.GetAsyncKeyState(0x11)>=0 || Native.GetAsyncKeyState(0x12)<0)return false;
+        swallowRightRelease=true;
+        PinToggle?.Invoke(target);
+        return true;
+    }
     bool TryArmRightGesture(Native.POINT p)
     {
         var hitWindow=Native.WindowFromPoint(p);
@@ -389,19 +417,21 @@ public sealed class InputHooks : IDisposable
         if((under!=0 && IsOverviewWindow?.Invoke(under)==true) || (hitWindow!=0 && IsOverviewWindow?.Invoke(hitWindow)==true))
         {
             var tile=OverviewPinTarget?.Invoke(p)??0;
-            if(tile!=0 && Native.IsWindow(tile))return ArmStationaryPin(tile,p);
+            if(tile!=0 && Native.IsWindow(tile))return PinShortcut(tile) || ArmStationaryPin(tile,p);
             return false;
         }
-        // Ordinary right clicks and right drags belong to the actual app under the
-        // pointer. Do not replay a delayed click or move an overlapping focused window.
-        // A title-bar hold pins the focused window, or releases an existing pin.
+        // A secondary panel can be visible without having keyboard focus.
+        // Only claim gestures on a real panel managed by this overview.
+        bool panel=under!=0 && (IsPinnedWindow?.Invoke(under)==true ||
+            (browsing && IsBrowsedWindow?.Invoke(under)==true));
+        if(panel && PinShortcut(under))return true;
         if(settings.NativeWindowControls)
         {
-            var focusedRoot=Native.GetAncestor(Native.GetForegroundWindow(),2);
-
-            if(under!=0 && (IsPinnedWindow?.Invoke(under)==true || (browsing && under==focusedRoot))
-                && Native.GetWindowRect(under,out var pinRect)
-                && FocusedClickPolicy.CanPinHold(HitTest(under,p,pinRect)))
+            if(!panel || !Native.GetWindowRect(under,out var pinRect))return false;
+            var captionHit=HitTest(under,p,pinRect);
+            bool safeBand=InFallbackCaption(p,pinRect) &&
+                p.X>pinRect.Left+48 && p.X<pinRect.Right-3*Math.Max(46,Native.GetSystemMetrics(30));
+            if(FocusedClickPolicy.CanPinHold(captionHit,safeBand) || (captionHit==1 && safeBand))
                 return ArmStationaryPin(under,p);
             return false;
         }
@@ -513,6 +543,12 @@ public sealed class InputHooks : IDisposable
         // Windows can reserve this chord. The keyboard hook handles that exact
         // chord when RegisterHotKey fails; never silently substitute another one.
     }
+    public void CancelDesktopGesture()
+    {
+        if(dragArmed && dragButton==1)swallowRelease=true;
+        Browsing=false;
+        pendingClient=0;
+    }
     public void SetOverview(bool value)
     {
         active = value;
@@ -533,7 +569,7 @@ public sealed class InputHooks : IDisposable
         if (code < 0) return Native.CallNextHookEx(hook, code, wp, lp);
         int key = Marshal.ReadInt32(lp);
         bool down = wp == 0x100 || wp == 0x104, up = wp == 0x101 || wp == 0x105;
-        if (down) { InteractionVersion++; GestureVersion++; lastDown = 0; pendingClient = 0; }
+        if (down) { InteractionVersion++; GestureVersion++; lastDown = 0; pendingClient = 0; if(key!=27)escapeSequence.Cancel(); }
         // Track the Win key here (this hook sees every key up/down) so the mouse hook has
         // an authoritative held-state for Win+drag. GetAsyncKeyState proved unreliable
         // when queried from inside the mouse hook.
@@ -546,7 +582,23 @@ public sealed class InputHooks : IDisposable
             if (down && ctrl && win && Native.GetAsyncKeyState(0x12) >= 0)
             { if (!spaceHeld) { spaceHeld = true; Toggle?.Invoke(); } return 1; }
         }
-        if (key == 27 && up && escapeHeld) { escapeHeld = false; return 1; }
+        if(key==27 && up)
+        {
+            escapeSequence.Release();
+            if(escapeHeld){escapeHeld=false;return 1;}
+        }
+        if(key==27 && down)
+        {
+            if(escapeHeld)return 1;
+            bool plain=!ctrl && !win && Native.GetAsyncKeyState(0x10)>=0 && Native.GetAsyncKeyState(0x12)>=0;
+            // KBDLLHOOKSTRUCT.time records the input time, even during a slow dismissal.
+            if(escapeSequence.Press(unchecked((uint)Marshal.ReadInt32(lp,12)),active && IsActive?.Invoke()==true,plain))
+            {
+                escapeHeld=true;
+                ExitRequested?.Invoke();
+                return 1;
+            }
+        }
         if (active && IsActive?.Invoke() == true && down)
         {
             if (key == 27 && EscapeDismisses(browsing, settings.NativeWindowControls, Native.GetAsyncKeyState(0x10) < 0))

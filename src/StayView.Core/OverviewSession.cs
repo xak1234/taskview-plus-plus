@@ -91,6 +91,7 @@ public sealed class OverviewSession : IDisposable
     public int DesktopTransitionDirection { get; private set; } = 1;
     public DesktopTransitionMode DesktopTransition { get; private set; } = DesktopTransitionMode.Appear;
     public event Action<IReadOnlyDictionary<nint, IReadOnlyList<Tile>>>? LayoutChanged;
+    public event Action? Entering;
     public event Action? Leaving;
     public event Action<Guid>? DesktopRemoved;
     // Raised when the current virtual desktop actually changed while the overview is up,
@@ -136,7 +137,7 @@ public sealed class OverviewSession : IDisposable
         // real screen position, as Task View does. Signalled the same way a desktop
         // switch signals its transition; only this first render of the session uses it.
         if (settings.AnimateLayout) { DesktopTransition = DesktopTransitionMode.FlyIn; DesktopTransitionVersion++; }
-        try { Reflow(); } catch { Exit(); throw; }
+        try { Entering?.Invoke(); Reflow(); } catch { Exit(); throw; }
     }
     public IReadOnlyList<AppWindow> DesktopWindows() => catalog.EnumerateDesktopPictures();
     public void Reflow()
@@ -184,7 +185,7 @@ public sealed class OverviewSession : IDisposable
             {
                 var w = group[i];
                 Native.RECT cell;
-                if(settings.AutoArrange)cell=slots[i];
+                if(settings.AutoArrange && !(IsPinned(w.Handle)&&positions.ContainsKey(w.Handle)))cell=slots[i];
                 else if(positions.TryGetValue(w.Handle,out var saved))
                 {
                     cell=ThumbnailLayout.Clamp(saved,canvasArea);
@@ -196,6 +197,7 @@ public sealed class OverviewSession : IDisposable
                     positions[w.Handle]=cell;
                     occupied.Add(cell);
                 }
+                if(IsPinned(w.Handle))positions[w.Handle]=cell;
                 currentCells[w.Handle] = cell;
                 tiles.Add(new(w, cell, cell, true, TileRole.Satellite));
             }
@@ -213,6 +215,12 @@ public sealed class OverviewSession : IDisposable
         // permission; minimized and foreign sources retain their native show state.
         RestoreMinimizedSourcesForOverview(
             windows.Concat(dockedWindows).GroupBy(w => w.Handle).Select(g => g.First()));
+    }
+    public Native.RECT? SavedCell(nint h)=>positions.TryGetValue(h,out var cell)?cell:
+        currentCells.TryGetValue(h,out cell)?cell:null;
+    public void RememberCell(nint h,Native.RECT cell)
+    {
+        if(cell.Width>0 && cell.Height>0)positions[h]=cell;
     }
     public void MoveTile(nint h, Native.RECT rect)
     {
@@ -261,6 +269,7 @@ public sealed class OverviewSession : IDisposable
         // normal rectangle so the DWM tile represents the real standard-sized app.
         if (Placements.Entries.TryGetValue(h, out var saved))
         {
+            Placements.RequireRestore(h);
             var p = saved.Placement;
             p.Length = System.Runtime.InteropServices.Marshal.SizeOf<Native.WINDOWPLACEMENT>();
             p.ShowCmd = 4; // SW_SHOWNOACTIVATE: passive DWM maintenance must not steal focus.
@@ -476,13 +485,12 @@ public sealed class OverviewSession : IDisposable
     }
     public void ApplyAutoArrangeSetting()
     {
-        if(settings.AutoArrange){positions.Clear();arrangeOrder.Clear();}
-        else
+        if(settings.AutoArrange)
         {
-            positions.Clear();
-            foreach(var pair in currentCells)positions[pair.Key]=pair.Value;
-            arrangeOrder.Clear();
+            foreach(var h in positions.Keys.Where(h=>!IsPinned(h)).ToList())positions.Remove(h);
         }
+        else foreach(var pair in currentCells)positions[pair.Key]=pair.Value;
+        arrangeOrder.Clear();
     }
     // Task View order is most-recently-used first. It is taken once from the z-order
     // captured at session entry and then kept, so tiles do not reshuffle every time focus
@@ -637,6 +645,7 @@ public sealed class OverviewSession : IDisposable
         int dx=left-current.Left,dy=top-current.Top;
         if(dx==0&&dy==0)return false;
         FocusedWindowGeometry.LogIfCaptionHidden(h,new Native.RECT(left,top,current.Width,current.Height),"overview presentation");
+        Placements.RequireRestore(h);
         if(!Native.SetWindowPos(h,0,left,top,0,0,0x15))return false; // NOSIZE|NOZORDER|NOACTIVATE
         var offset=presentationOffset.GetValueOrDefault(h);
         presentationOffset[h]=(offset.X+dx,offset.Y+dy);
@@ -874,6 +883,9 @@ public sealed class OverviewSession : IDisposable
     void DesktopChanged()
     {
         if(!Active)return;
+        EndTileDrag();
+        lastPreview=null;
+        settling.Clear();
         livePreviewSources.Clear();
         // Mark only actual desktop switches for delivery animation. Ordinary reflows
         // (window open/close, docking, monitor changes, removing an inactive desktop)
@@ -893,7 +905,7 @@ public sealed class OverviewSession : IDisposable
         if (!Active) return;
         // Journal the focused window's final geometry before it is restored, so an Esc
         // that lands right after a resize still dismisses to the size the user chose.
-        SyncUserGeometry(Selected, true);
+        if(!IsPinned(Selected)) SyncUserGeometry(Selected, true);
         Active = false;
         // Docked tiles are the overview's minimized set: whatever is in the dock on the way
         // out is left minimized (after its placement is restored, so it un-minimizes to the

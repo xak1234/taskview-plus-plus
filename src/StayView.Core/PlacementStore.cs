@@ -8,6 +8,9 @@ public sealed class SavedPlacement
     public long Monitor {get;set;} public uint Dpi {get;set;} public int Z {get;set;}
     public bool Topmost {get;set;} public bool Visible {get;set;} public int Cloaked {get;set;}
     public Guid DesktopId {get;set;}
+    // Old recovery files predate selective restore and still need recovery.
+    public bool RestoreRequired {get;set;}=true;
+    public bool RaisedByPin {get;set;}
 }
 public sealed class PlacementStore
 {
@@ -35,8 +38,19 @@ public sealed class PlacementStore
     public bool Capture(nint h,int z,Guid desktopId=default) {
         if(saved.ContainsKey(h))return false;
         if(!TrySnapshot(h,z,desktopId,out var snapshot))return false;
+        snapshot.RestoreRequired=false;
         saved[h]=snapshot;
         return true;
+    }
+    public void TrackPin(nint h,bool raised)
+    {
+        if(saved.TryGetValue(h,out var entry) && entry.RaisedByPin!=raised)
+        { entry.RaisedByPin=raised; Persist(); }
+    }
+    public void RequireRestore(nint h)
+    {
+        if(saved.TryGetValue(h,out var entry) && !entry.RestoreRequired)
+        { entry.RestoreRequired=true; Persist(); }
     }
     public void Persist() {Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(journal))!);File.WriteAllText(journal+".tmp",JsonSerializer.Serialize(saved.Values,json));File.Move(journal+".tmp",journal,true);}
     // A window the user deliberately dragged keeps where they put it: refresh its journal
@@ -55,6 +69,7 @@ public sealed class PlacementStore
             replacement.Bounds=Offset(replacement.Bounds,-dx,-dy);
             var p=replacement.Placement;p.NormalPosition=Offset(p.NormalPosition,-dx,-dy);replacement.Placement=p;
         }
+        replacement.RestoreRequired=dx!=0||dy!=0;
         saved[h]=replacement;
         Persist();
     }
@@ -100,6 +115,7 @@ public sealed class PlacementStore
         var p=entry.Placement;
         p.NormalPosition=Shift(p.NormalPosition,dx,dy);
         entry.Placement=p;
+        entry.RestoreRequired=true;
         var target=entry.Bounds;
         entry.Monitor=Native.MonitorFromRect(ref target,2);
         Persist();
@@ -145,7 +161,11 @@ public sealed class PlacementStore
             ok=Native.SetWindowPos(h,s.Topmost?-1:0,r.Left,r.Top,r.Width,r.Height,0x10|0x4000)&&ok;
         }else ok=Native.SetWindowPos(h,s.Topmost?-1:0,0,0,0,0,0x13|0x4000)&&ok;
         // A failed restore remains in the journal; never substitute an invented size.
-        if(s.DesktopId!=Guid.Empty){desktops??=new VirtualDesktopService();if(desktops.WindowDesktop(h)!=s.DesktopId)ok=desktops.Move(h,s.DesktopId)&&ok;}
+        if(s.DesktopId!=Guid.Empty){
+            desktops??=new VirtualDesktopService();
+            var owner=desktops.WindowDesktop(h);
+            if(owner!=Guid.Empty && owner!=s.DesktopId)ok=desktops.Move(h,s.DesktopId)&&ok;
+        }
         return ok;
     }
     // Bounds captured while iconic are not screen positions. In that case let Windows
@@ -168,7 +188,8 @@ public sealed class PlacementStore
     public void Restore() {
         // One desktop service for the whole batch instead of one COM activation per window.
         var desktops=new VirtualDesktopService();
-        foreach(var s in saved.Values.OrderByDescending(x=>x.Z).ToList())if(RestoreOne(s,desktops))saved.Remove((nint)s.Handle);
+        foreach(var s in saved.Values.OrderByDescending(x=>x.Z).ToList())
+            if(!s.RestoreRequired || RestoreOne(s,desktops))saved.Remove((nint)s.Handle);
         if(saved.Count>0)Log.Write("Some placements need recovery on the next launch.");
         PersistOrDelete();
     }
@@ -183,7 +204,12 @@ public sealed class PlacementStore
             var list=JsonSerializer.Deserialize<List<SavedPlacement>>(File.ReadAllText(Journal),json)??[];
             var pending=new List<SavedPlacement>();
             var desktops=new VirtualDesktopService();
-            foreach(var s in list.OrderByDescending(x=>x.Z))if(!RestoreOne(s,desktops))pending.Add(s);
+            foreach(var s in list.OrderByDescending(x=>x.Z))
+            {
+                if(s.RaisedByPin && SameWindow(s))
+                    Native.SetWindowPos((nint)s.Handle,-2,0,0,0,0,0x4013);
+                if(s.RestoreRequired && !RestoreOne(s,desktops))pending.Add(s);
+            }
             if(pending.Count==0){File.Delete(Journal);return;}
             File.WriteAllText(Journal+".tmp",JsonSerializer.Serialize(pending,json));
             File.Move(Journal+".tmp",Journal,true);

@@ -25,18 +25,10 @@ public static class PinnedWindowPolicy
     public static bool CanFocus(bool pinned) => !pinned;
     public static bool CanDragTile(bool pinned) => !pinned;
 
-    // Chromium, Electron and DWM invisible borders settle a few pixels off the rect we
-    // requested. Treating that as a violation and calling SetWindowPos on every tick
-    // makes those windows drop the caret, so small deltas are the window's own frame,
-    // not a move the pin must undo.
-    public static bool IsSettledAdjustment(Native.RECT now, Native.RECT locked)
-    {
-        const int slack = 16;
-        return Math.Abs(now.Left - locked.Left) <= slack
-            && Math.Abs(now.Top - locked.Top) <= slack
-            && Math.Abs(now.Width - locked.Width) <= slack
-            && Math.Abs(now.Height - locked.Height) <= slack;
-    }
+    // The baseline is the actual native frame measured at pin time.
+    public static bool IsSettledAdjustment(Native.RECT now, Native.RECT locked) => now.Equals(locked);
+    public static bool UsableFrame(Native.RECT r) =>
+        r.Width>0 && r.Height>0 && !(r.Left<=-32000 && r.Top<=-32000);
 
     // Pins stay above every other panel, so any real overlap is a panel the pin hides.
     // A few pixels of frame contact is not coverage.

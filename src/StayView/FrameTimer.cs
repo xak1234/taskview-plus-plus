@@ -20,8 +20,23 @@ sealed class FrameTimer
     public void Stop()
     {
         if (!IsEnabled) return;
-        IsEnabled = false;
+        IsEnabled = false; generation++;
         CompositionTarget.Rendering -= OnRendering;
     }
-    void OnRendering(object? sender, object e) => Tick?.Invoke(this, e);
+    // Cross-process desktop queries can pump Windows messages. Running them inside
+    // Rendering re-enters XAML during its protected draw and terminates the UI.
+    readonly Microsoft.UI.Dispatching.DispatcherQueue dispatcher =
+        Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+    int generation;
+    bool queued;
+    void OnRendering(object? sender,object e)
+    {
+        if(queued || !IsEnabled)return;
+        queued=true;
+        int version=generation;
+        if(!dispatcher.TryEnqueue(()=>{
+            try { if(IsEnabled && version==generation)Tick?.Invoke(this,EventArgs.Empty); }
+            finally { queued=false; }
+        }))queued=false;
+    }
 }

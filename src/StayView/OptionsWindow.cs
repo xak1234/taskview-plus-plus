@@ -10,11 +10,12 @@ namespace StayView;
 // the right), native toggle switches for on/off settings and a segmented control for
 // choices. Dropdowns are avoided on purpose: this transient panel closes when it loses
 // activation, and a popup list could trigger that.
+enum LayoutChange { Arrange, FocusLimit, Dock, Strip }
 sealed class OptionsWindow : Window
 {
     readonly Settings settings;
     readonly Action appearanceChanged;
-    readonly Action layoutChanged;
+    readonly Action<LayoutChange> layoutChanged;
     readonly Action exitApp;
     readonly Grid root=new();
     bool hasActivated;
@@ -33,7 +34,7 @@ sealed class OptionsWindow : Window
     const int PillOpacity=70;
     const double PanelWidth=560;
 
-    public OptionsWindow(Settings settings,Action appearanceChanged,Action layoutChanged,Action exitApp,nint owner)
+    public OptionsWindow(Settings settings,Action appearanceChanged,Action<LayoutChange> layoutChanged,Action exitApp,nint owner)
     {
         this.settings=settings;this.appearanceChanged=appearanceChanged;this.layoutChanged=layoutChanged;this.exitApp=exitApp;
         Title="Taskview++ Settings";
@@ -88,16 +89,16 @@ sealed class OptionsWindow : Window
         Setting(layoutCard,"Native window behaviour","Keep window positions and normal Windows mouse controls",
             Toggle(settings.NativeWindowControls,v=>{settings.NativeWindowControls=v;settings.Save();}));
         Setting(layoutCard,"Auto-arrange","Keep windows in the Task View layout",
-            Toggle(settings.AutoArrange,v=>{settings.AutoArrange=v;settings.Save();layoutChanged();}));
+            Toggle(settings.AutoArrange,v=>{settings.AutoArrange=v;settings.Save();layoutChanged(LayoutChange.Arrange);}));
         Setting(layoutCard,"Repel windows","Arrange neighbouring previews while a preview is dragged",
             Toggle(settings.RepelWindows,v=>{settings.RepelWindows=v;settings.Save();}));
         Setting(layoutCard,"Focused windows","How many windows can be brought forward at once",
-            Segmented(new[]{"1","2","3","4","5"},Math.Clamp(settings.MaxBrowsedWindows,1,5)-1,i=>{settings.MaxBrowsedWindows=i+1;settings.Save();layoutChanged();},true),stacked:true);
+            Segmented(new[]{"1","2","3","4","5"},Math.Clamp(settings.MaxBrowsedWindows,1,5)-1,i=>{settings.MaxBrowsedWindows=i+1;settings.Save();layoutChanged(LayoutChange.FocusLimit);},true),stacked:true);
 
         // DOCK
         var dock=Section(body,"Dock");
         Setting(dock,"Dock minimized windows","Minimized windows sit in the desktop bar",
-            Toggle(settings.DockMinimizedWindows,v=>{settings.DockMinimizedWindows=v;settings.Save();layoutChanged();}));
+            Toggle(settings.DockMinimizedWindows,v=>{settings.DockMinimizedWindows=v;settings.Save();layoutChanged(LayoutChange.Dock);}));
         Setting(dock,"Dock on bar contact","Holding a window against the bar for a second docks it",
             Toggle(settings.DockOnBarContact,v=>{settings.DockOnBarContact=v;settings.Save();}));
         Setting(dock,"Plasma effect","Electric arcs when a window meets the bar",
@@ -106,7 +107,7 @@ sealed class OptionsWindow : Window
         // DESKTOPS
         var desktops=Section(body,"Desktops");
         Setting(desktops,"Desktop bar position","Where the virtual desktop bar sits",
-            Segmented(new[]{"Top","Bottom"},settings.DesktopStripPosition==DesktopStripPosition.Bottom?1:0,i=>{settings.DesktopStripPosition=i==1?DesktopStripPosition.Bottom:DesktopStripPosition.Top;settings.Save();layoutChanged();}));
+            Segmented(new[]{"Top","Bottom"},settings.DesktopStripPosition==DesktopStripPosition.Bottom?1:0,i=>{settings.DesktopStripPosition=i==1?DesktopStripPosition.Bottom:DesktopStripPosition.Top;settings.Save();layoutChanged(LayoutChange.Strip);}));
         Setting(desktops,"Opening animation","Windows fly into place when the overview opens",
             Toggle(settings.AnimateLayout,v=>{settings.AnimateLayout=v;settings.Save();}));
         var transitionModes=new[]{DesktopTransitionMode.Slide,DesktopTransitionMode.Appear,DesktopTransitionMode.ShiftInRight,DesktopTransitionMode.ShiftInLeft,DesktopTransitionMode.Implode,DesktopTransitionMode.Explode};
@@ -149,6 +150,7 @@ sealed class OptionsWindow : Window
             VerticalAlignment=VerticalAlignment.Top,CornerRadius=new CornerRadius(6),BorderThickness=new Thickness(0),
             Background=new SolidColorBrush(Microsoft.UI.Colors.Transparent),Foreground=GlassAppearance.SecondaryBrush()};
         ToolTipService.SetToolTip(close,"Close");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(close,"Close settings");
         close.Click+=(_,_)=>Close();
         Grid.SetColumn(close,2);header.Children.Add(close);
         return header;
@@ -165,6 +167,7 @@ sealed class OptionsWindow : Window
             Foreground=new SolidColorBrush(Windows.UI.Color.FromArgb(255,255,140,140))});
         content.Children.Add(new TextBlock{Text="Quit Taskview++",FontFamily=Text,FontSize=13,VerticalAlignment=VerticalAlignment.Center});
         quit.Content=content;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(quit,"Quit Taskview++");
         quit.Click+=(_,_)=>exitApp();
         return quit;
     }
@@ -204,6 +207,7 @@ sealed class OptionsWindow : Window
     // for wide option sets).
     static void Setting(StackPanel rows,string name,string description,FrameworkElement control,bool stacked=false)
     {
+        if(control is ToggleSwitch)Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(control,name);
         if(rows.Children.Count>0)
             rows.Children.Add(new Border{Height=1,Background=GlassAppearance.EdgeBrush(),Opacity=.6,Margin=new Thickness(16,0,16,0)});
         var labels=new StackPanel{Spacing=2,VerticalAlignment=VerticalAlignment.Center};

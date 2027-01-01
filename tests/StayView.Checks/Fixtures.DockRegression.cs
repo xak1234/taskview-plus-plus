@@ -7,6 +7,11 @@ static partial class Fixtures
     // Exercise that late raise with a normal (non-topmost) canvas and a pin up.
     public static async Task CheckDesktopPresentation()
     {
+        // The shell can still create new HWNDs on the departing desktop after
+        // Current has changed. Establish a stable home before creating the fixtures.
+        var desktops=new VirtualDesktopService();
+        var home=desktops.Current;
+        if(home==Guid.Empty)throw new Exception("No current desktop for presentation test");
         var ready=new TaskCompletionSource<nint[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread=new Thread(()=>
         {
@@ -32,13 +37,18 @@ static partial class Fixtures
         var handles=await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var dock=handles[0];var canvas=handles[1];var pin=handles[2];var grid=handles[3];
         var journal=Path.Combine(Path.GetTempPath(),"StayView-presentation-"+Guid.NewGuid().ToString("N")+".json");
-        var desktops=new VirtualDesktopService();
-        var home=desktops.Current;
         var other=desktops.List().FirstOrDefault(d=>d.Id!=home);
         var geometry=handles.ToDictionary(h=>h,h=>{Native.GetWindowRect(h,out var r);return r;});
         var placement=handles.ToDictionary(h=>h,Native.Placement);
         try
         {
+            foreach(var h in handles)
+            {
+                if(desktops.WindowDesktop(h)!=home && !desktops.Move(h,home))
+                    throw new Exception("Could not place disposable presentation fixture on the test desktop");
+            }
+            if(desktops.Current!=home || handles.Any(h=>desktops.WindowDesktop(h)!=home))
+                throw new Exception("Presentation fixtures must start on the current desktop");
             using var catalog=new WindowCatalog(desktops,_=>false);
             using var session=new OverviewSession(catalog,desktops,new Settings{AnimateLayout=false},new PlacementStore(journal));
             session.IsPinnedWindow=h=>h==pin;
@@ -64,7 +74,7 @@ static partial class Fixtures
                 session.KeepSourcesBehind(canvas,new[]{grid,pin},new[]{dock,pin});
                 await Task.Delay(80);
                 if(!Native.IsAbove(canvas,dock)||!Native.IsAbove(canvas,grid)||!Native.IsAbove(pin,canvas))
-                    throw new Exception("Late source raise escaped browse presentation repair");
+                    throw new Exception($"Late source raise escaped browse presentation repair cycle={cycle} canvasAboveDock={Native.IsAbove(canvas,dock)} canvasAboveGrid={Native.IsAbove(canvas,grid)} pinAboveCanvas={Native.IsAbove(pin,canvas)} current={desktops.Current} observed={session.ObservedDesktop} home={home} dock={desktops.WindowDesktop(dock)} grid={desktops.WindowDesktop(grid)} visible={Native.IsWindowVisible(canvas)}");
                 if(!session.IsDocked(dock)||!session.IsMinimizedDocked(dock))throw new Exception("Presentation repair changed dock status");
                 if(Native.GetForegroundWindow()!=foreground)throw new Exception("Presentation repair stole focus");
                 foreach(var h in handles)
@@ -311,7 +321,13 @@ static partial class Fixtures
         finally
         {
             session?.Exit();
-            if(desktops.Current!=home)desktops.Switch(home);
+            if(desktops.Current!=home)
+            {
+                desktops.Switch(home);
+                for(int i=0;i<40 && desktops.Current!=home;i++)await Task.Delay(50);
+                // Acknowledge the shell handoff before the next test opens its windows.
+                await Task.Delay(500);
+            }
             if(target!=0 && Native.IsWindow(target))Native.PostMessage(target,0x10,0,0);
             try{if(!fixtures.WaitForExit(2000))fixtures.Kill();}catch{}
             if(oldForeground!=0 && Native.IsWindow(oldForeground))Native.SetForegroundWindow(oldForeground);

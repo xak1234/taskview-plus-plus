@@ -4,11 +4,7 @@ public sealed record Tile(AppWindow Window,Native.RECT Cell,Native.RECT Client,b
 public sealed record DesktopStripGeometry(double CardWidth,double AddWidth,double AddLeft,IReadOnlyList<double> DesktopLefts,double GroupLeft,double GroupRight);
 public static class Tiler
 {
-    // Desktop-strip geometry is shared with tests so the mixed-width + card stays centered.
-    // The add card is label-width and inserted at the midpoint rather than being permanently
-    // appended on the far right.
-    // addGap is the space between the + card and the desktops either side of it (defaults
-    // to the card-to-card gap).
+    // Centre the whole strip, including the add button between the two groups.
     public static DesktopStripGeometry DesktopStripLayout(
         int desktopCount,bool includeAdd,double canvasWidth,double gap,double requestedAddWidth=72,double? addGap=null)
     {
@@ -24,8 +20,6 @@ public static class Tiler
             return new(width,0,canvasWidth/2,Enumerable.Range(0,desktopCount).Select(i=>left+i*(width+gap)).ToArray(),left,left+total);
         }
 
-        // The + control itself is pinned to the exact horizontal centre. Existing desktops
-        // are split around it; when the count is odd the extra desktop goes on the left.
         int leftCount=(desktopCount+1)/2,rightCount=desktopCount-leftCount;
         int maxSide=Math.Max(leftCount,rightCount);
         double addWidth=Math.Clamp(requestedAddWidth,28,Math.Max(28,canvasWidth-48));
@@ -39,7 +33,8 @@ public static class Tiler
         for(int i=0;i<rightCount;i++)positions.Add(rightStart+i*(cardWidth+gap));
         double groupLeft=leftCount>0?leftStart:addLeft;
         double groupRight=rightCount>0?rightStart+(rightCount-1)*(cardWidth+gap)+cardWidth:addLeft+addWidth;
-        return new(cardWidth,addWidth,addLeft,positions,groupLeft,groupRight);
+        double shift=(canvasWidth-groupLeft-groupRight)/2;
+        return new(cardWidth,addWidth,addLeft+shift,positions.Select(x=>x+shift).ToArray(),groupLeft+shift,groupRight+shift);
     }
 
     public static IReadOnlyList<Native.RECT> Layout(int count,Native.RECT area,int gap,int minWidth,nint expanded,IReadOnlyList<AppWindow> windows) {

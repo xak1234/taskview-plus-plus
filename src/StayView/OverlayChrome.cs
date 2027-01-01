@@ -227,6 +227,7 @@ sealed class OverlayChrome : Window
         var options = new Button { Content = "⚙", Width=36, Height=32, Padding=new Thickness(0),
             Background = GlassAppearance.SurfaceBrush2(settings.GlassOpacity), Foreground = GlassAppearance.PrimaryBrush(),
             CornerRadius = new CornerRadius(7), BorderThickness=new Thickness(0) };
+        AutomationPropertiesName(options,"Settings");
         options.Click += (_, _) => showOptions(Handle);
         Add(options, 14, 14);
         // No on-canvas exit button: Esc dismisses the overview, and the tray menu (or the
@@ -325,7 +326,7 @@ sealed class OverlayChrome : Window
         // Our canvas/options/popout can transiently own foreground while the browse remains
         // live. Keep the logical primary thick in that handoff instead of making every frame
         // look unfocused for one turn.
-        return focused!=0?focused:browsed.FirstOrDefault();
+        return focused!=0?focused:browsed.Contains(session.Selected)?session.Selected:0;
     }
     // Keep the canvas below EVERY browsed real HWND without changing the real windows'
     // order relative to one another. Windows already puts the foreground source on top;
@@ -391,6 +392,20 @@ sealed class OverlayChrome : Window
         Native.SetWindowPos(Handle, ZOrderTarget, 0, 0, 0, 0, 0x13);
         LowerSmallSources();
     }
+    public void CancelDesktopGesture()=>tilesView.CancelDesktopGesture();
+
+    // Rendering replaces the card tree. Let XAML finish dispatching the press first.
+    int switchRequest;
+    void QueueDesktopChange(Func<bool> change)
+    {
+        int request=++switchRequest;
+        int version=session.DesktopTransitionVersion;
+        DispatcherQueue.TryEnqueue(()=>{
+            if(request!=switchRequest || !session.Active || version!=session.DesktopTransitionVersion)return;
+            bool ok=session.ChangeDesktop(change);
+            Log.Write($"[desktop] card change={ok} now={session.Desktops.Current}");
+        });
+    }
     void BuildDesktopStrip()
     {
         StopCardZoom();
@@ -401,11 +416,7 @@ sealed class OverlayChrome : Window
         if (desktops.Count == 0) desktops = [new(session.Desktops.Current, "Current desktop", true)];
         bool canCreateDesktop=session.Desktops.Available;
         double gap = 28;
-        var addLabel=new TextBlock { Text="NEW DESKTOP",FontSize=7,
-            FontFamily=new FontFamily("Cascadia Mono, Consolas"),CharacterSpacing=60,
-            Foreground=GlassAppearance.SecondaryBrush(),TextAlignment=TextAlignment.Center };
-        addLabel.Measure(new Windows.Foundation.Size(double.PositiveInfinity,double.PositiveInfinity));
-        double requestedAddWidth=Math.Max(28,Math.Ceiling(addLabel.DesiredSize.Width));
+        const double requestedAddWidth=28;
         // Desktops sit snug against the centred + card (tiny gap); desktops keep the wider gap between each other.
         const double AddCardGap=6;
         var stripLayout=Tiler.DesktopStripLayout(desktops.Count,canCreateDesktop,canvas.Width,gap,requestedAddWidth,AddCardGap);
@@ -433,9 +444,9 @@ sealed class OverlayChrome : Window
             new Native.RECT(work.Left+(int)Math.Round((cardsRight+CardGap)*scale),laneTop,Math.Max(0,(int)Math.Round((canvas.Width-dockOuter-CardGap-cardsRight)*scale)),laneHeight));
         if(canCreateDesktop)
         {
-            double addHeight=Math.Min(height,32);
+            double addHeight=Math.Min(height,28);
             var plus=new TextBlock {
-                Text="+",FontSize=22,FontWeight=Microsoft.UI.Text.FontWeights.Light,
+                Text="+",FontSize=18,FontWeight=Microsoft.UI.Text.FontWeights.Normal,
                 Foreground=GlassAppearance.PrimaryBrush(),HorizontalAlignment=HorizontalAlignment.Center,
                 VerticalAlignment=VerticalAlignment.Center,TextAlignment=TextAlignment.Center
             };
@@ -445,12 +456,11 @@ sealed class OverlayChrome : Window
                 Background=GlassAppearance.SurfaceBrush2(Math.Max(35,settings.GlassOpacity-20))
             };
             AutomationPropertiesName(addCard,"New desktop");
-            addCard.Tapped+=(_,e)=>{
+            addCard.PointerPressed+=(_,e)=>{
+                if(!e.GetCurrentPoint(addCard).Properties.IsLeftButtonPressed)return;
                 switchTimer.Stop();pendingSwitch=Guid.Empty;e.Handled=true;
-                session.ChangeDesktop(()=>session.Desktops.Create());
+                QueueDesktopChange(()=>session.Desktops.Create());
             };
-            // The + card speaks for itself; no caption under it. (The label is still
-            // measured above only to keep the card's established width.)
             Add(addCard,stripLayout.AddLeft,cardTop+(height-addHeight)/2);
         }
 
@@ -487,7 +497,7 @@ sealed class OverlayChrome : Window
                 switchTimer.Stop();pendingSwitch=Guid.Empty;
                 if (target.Current || target.Id == session.Desktops.Current) return;
                 e.Handled = true;
-                bool ok=session.ChangeDesktop(() => session.Desktops.Switch(target.Id)); Log.Write($"[desktop] card click switch {target.Id} -> {(ok?"ok":"FAILED")} now={session.Desktops.Current}");
+                QueueDesktopChange(()=>target.Id!=session.Desktops.Current && session.Desktops.Switch(target.Id));
             };
             // Right-click is now the direct popout gesture for an alternate desktop.
             // Mark it handled so WinUI does not also open the old context flyout.

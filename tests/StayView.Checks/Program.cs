@@ -1,6 +1,8 @@
 using StayView.Core;
 using System.Text.Json;
 Fixtures.SetProcessDpiAwarenessContext(-4);
+if(args.Length>0&&args[0]=="panel-menu-checks"){await InteractionChecks.Run(nativeOnly:true,desktopOnly:true,menuOnly:true);return;}
+if(args.Length>0&&args[0]=="presentation-checks"){await Fixtures.CheckDesktopPresentation();return;}
 if(args.Length>0&&args[0]=="dock-activation-review"){await Fixtures.CheckPassiveDockActivation();await Fixtures.CheckForeignDockReentry();await Fixtures.CheckDesktopPresentation();return;}
 var options=new JsonSerializerOptions{IncludeFields=true,WriteIndented=true};
 if(args.Length>0&&args[0]=="stayview-windows"){
@@ -323,6 +325,13 @@ Console.WriteLine("PASS: focused windows keep a 15% configured-size floor while 
 
     // Malformed but valid JSON loads as nothing saved / drops broken entries, never throws.
     var bad=Path.Combine(Path.GetTempPath(),"stayview-workspace-bad.json");
+    var savedPin=file.Windows[0] with {Pinned=true,PinTileOnly=true,TileBounds=new Native.RECT(45,55,220,160)};
+    var savedPrimary=file.Windows[0] with {Pinned=true,PinTileOnly=false,BrowseRank=1,Primary=true};
+    if(!WorkspaceStore.Save(file with {Windows=[savedPin,savedPrimary]},bad)
+        || WorkspaceStore.Load(bad) is not {} restoredLayout
+        || !restoredLayout.Windows.SequenceEqual(new[]{savedPin,savedPrimary}))
+        throw new Exception("Tile pin and focused pin must survive workspace serialization");
+    Console.WriteLine("PASS: unfocused tile and focused pin retain their separate states.");
     File.WriteAllText(bad,"{\"Session\":{\"BootMinuteUtc\":1,\"LogonId\":2}}");
     if(WorkspaceStore.Load(bad)!=null)throw new Exception("A file with no window list loads as nothing saved");
     File.WriteAllText(bad,"{\"Session\":{\"BootMinuteUtc\":1,\"LogonId\":2},\"Windows\":[{\"Exe\":null},{\"Exe\":\"C:\\\\a.exe\",\"Class\":\"C\",\"Title\":\"T\",\"CommandLine\":\"a\",\"ProcessKey\":\"1:1\"}]}");
@@ -378,20 +387,20 @@ if(Math.Abs(stripLayout.AddWidth-64)>.001)
 if(Math.Abs((stripLayout.AddLeft+stripLayout.AddWidth/2)-960)>.001)
     throw new Exception("New desktop card must be horizontally centered");
 var oddStripLayout=Tiler.DesktopStripLayout(3,true,1500,28,64);
-if(Math.Abs((oddStripLayout.AddLeft+oddStripLayout.AddWidth/2)-750)>.001||oddStripLayout.DesktopLefts.Count!=3)
-    throw new Exception("New desktop card must remain centered with an odd desktop count");
+if(Math.Abs(oddStripLayout.GroupLeft+oddStripLayout.GroupRight-1500)>.001||oddStripLayout.DesktopLefts.Count!=3)
+    throw new Exception("Odd desktop strip must be centred as a group");
 foreach(var (count,canvasW) in new[]{(1,1920d),(2,1920d),(3,1500d),(4,1920d),(9,1920d),(16,1280d)})
 {
     var snug=Tiler.DesktopStripLayout(count,true,canvasW,28,64,6);
     int left=(count+1)/2;
     var lefts=snug.DesktopLefts;
-    if(Math.Abs((snug.AddLeft+snug.AddWidth/2)-canvasW/2)>.001)throw new Exception("Snug + card left the centre");
+    if(Math.Abs(snug.GroupLeft+snug.GroupRight-canvasW)>.001)throw new Exception("Desktop strip is off centre");
     if(left>0&&Math.Abs(snug.AddLeft-(lefts[left-1]+snug.CardWidth)-6)>.001)throw new Exception("Desktop left of + is not a tiny gap away");
     if(count>left&&Math.Abs(lefts[left]-(snug.AddLeft+snug.AddWidth)-6)>.001)throw new Exception("Desktop right of + is not a tiny gap away");
     for(int i=1;i<lefts.Count;i++)if(i!=left&&Math.Abs(lefts[i]-(lefts[i-1]+snug.CardWidth)-28)>.001)throw new Exception("Desktop-to-desktop gap changed");
     if(lefts.Count>0&&(lefts[0]<-.001||lefts[^1]+snug.CardWidth>canvasW+.001))throw new Exception("Snug desktop strip escaped the canvas");
 }
-Console.WriteLine("PASS: desktops sit a tiny gap either side of the centred + card and keep their own spacing.");
+Console.WriteLine("PASS: centred desktop group with an inset add button.");
 foreach(var area in new[]{new Native.RECT(0,0,1920,900),new Native.RECT(-1920,100,1500,800),new Native.RECT(0,-1080,900,1000)})
 for(int n=1;n<=12;n++){
     var windows=Enumerable.Range(1,n).Select(i=>new AppWindow(i,"Test",1,false,false)).ToList();
@@ -525,6 +534,27 @@ if(!PinnedWindowPolicy.NeedsHomeReturn(false,pinHome,Guid.NewGuid())
     if(!DesktopArrangement.FocusOnArrival([],new[]{fullPin},_=>true,0).SequenceEqual(new[]{fullPin}))throw new Exception("Full-size pins survive an otherwise unfocused desktop round trip");
     if(DesktopArrangement.FocusOnArrival(new nint[]{1,2,3},[],_=>true,2).Count!=2)throw new Exception("Restored focus respects the configured allowance");
 }
+{
+    var esc=new EscapeSequence();
+    if(esc.Press(100,true,true)||esc.Press(120,true,true))throw new Exception("Held Esc requested exit");
+    esc.Release();
+    if(!esc.Press(700,false,true))throw new Exception("Grid dismissal lost second Esc");
+    esc.Release();
+    if(esc.Press(800,false,true))throw new Exception("Tray Esc armed a quit");
+    esc.Release();
+    if(esc.Press(900,true,true))throw new Exception("First focused Esc quit");
+    esc.Release();
+    if(esc.Press(1501,true,true))throw new Exception("Slow Esc quit");
+    esc.Release();esc.Cancel();
+    if(esc.Press(1600,true,true))throw new Exception("Interrupted Esc quit");
+    esc.Release();
+    if(esc.Press(1700,true,false))throw new Exception("Modified Esc quit");
+    esc.Release();
+    if(esc.Press(1800,true,true))throw new Exception("Modified Esc armed a quit");
+    esc.Release();
+    if(!esc.Press(2000,true,true))throw new Exception("Focused double Esc ignored");
+    Console.WriteLine("PASS: double Esc exits from grid or focus, ignoring holds, interruptions and modifiers.");
+}
 if(InputHooks.EscapeDismisses(true,true,false))throw new Exception("Esc belongs to the focused window under native controls");
 if(!InputHooks.EscapeDismisses(true,true,true))throw new Exception("Shift+Esc leaves even with a window in front");
 if(!InputHooks.EscapeDismisses(false,true,false)||!InputHooks.EscapeDismisses(true,false,false))throw new Exception("Esc on the grid, or without native controls, leaves");
@@ -608,9 +638,9 @@ if(FocusedDockDrop.ShouldDock(onBar,default,pinned:false,maximized:false))
     throw new Exception("No visible bar, no dock");
 var lockedPin=new Native.RECT(10,20,300,200);
 if(!PinnedWindowPolicy.IsSettledAdjustment(lockedPin,lockedPin)
-    ||!PinnedWindowPolicy.IsSettledAdjustment(new Native.RECT(18,12,308,192),lockedPin)
-    ||PinnedWindowPolicy.IsSettledAdjustment(new Native.RECT(40,20,300,200),lockedPin))
-    throw new Exception("Pinned geometry must absorb frame slack without accepting a real move");
+    ||PinnedWindowPolicy.IsSettledAdjustment(new Native.RECT(11,20,300,200),lockedPin)
+    ||PinnedWindowPolicy.IsSettledAdjustment(new Native.RECT(-32000,-32000,300,200),lockedPin))
+    throw new Exception("A pin must never adopt a different frame");
 var pinRect=new Native.RECT(100,100,200,200);
 var covered=new Native.RECT(150,150,180,160);
 var beside=new Native.RECT(400,100,80,80);
